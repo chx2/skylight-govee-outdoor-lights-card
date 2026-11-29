@@ -1,0 +1,253 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Outdoor lights card harness</title>
+<style>
+  :root { --primary-color:#ff9800; --primary-text-color:#212121; --secondary-text-color:#666;
+          --card-background-color:#fff; --divider-color:#ddd; --secondary-background-color:#f2f2f2; }
+  body { margin:0; font-family:Roboto,sans-serif; background:#fafafa; color:var(--primary-text-color); display:grid; gap:16px;
+         grid-template-columns:minmax(0,480px) minmax(0,560px); padding:16px; align-items:start; }
+  ha-card { color:var(--primary-text-color); background:var(--card-background-color); border-radius:12px; box-shadow:0 1px 3px rgba(0,0,0,.3); }
+  ha-form { display:grid; gap:8px; } ha-form label { display:grid; gap:2px; font-size:13px; }
+  #editor { background:var(--card-background-color); padding:16px; border-radius:12px; }
+  @media (max-width:800px) { body { grid-template-columns:minmax(0,1fr); padding:8px; } }
+  @media (prefers-color-scheme:dark) {
+    :root { --primary-text-color:#e1e1e1; --secondary-text-color:#9b9b9b; --card-background-color:#1c1c1f;
+            --divider-color:#3a3a3f; --secondary-background-color:#2a2a2f; color-scheme:dark; }
+    body { background:#111; }
+  }
+  pre { grid-column:1/-1; background:#222; color:#9f9; padding:8px; font-size:12px; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
+</style>
+</head>
+<body>
+<div id="card"></div>
+<div id="editor"></div>
+<pre id="log"></pre>
+<script>
+  // A fake Home Assistant that behaves like the Govee Cloud integration:
+  //  - govee.set_segment_color changes no entity, and rejects segments past the last one
+  //  - the light has no colour, and the scene lists say None, while it's off
+  //  - the scene list keeps its scene after segments are painted
+  //
+  // ?segments=none  no segment entities      ?empty=1  a new card with nothing set up
+  // ?blank=1        segments start untouched (all white)
+  // ?only=card      just the card, or ?only=editor, for the README's pictures
+  // In the console: failNext = "message" makes the next action fail. `house` is what
+  // the real lights would show, and setState() changes an entity from outside the card.
+  const params = new URLSearchParams(location.search);
+  const COUNT = 15;
+  const DEVICE = "device1";
+  window.calls = [];
+  window.failNext = null;
+  window.house = Array(COUNT).fill("255,255,255");
+  window.store = JSON.parse(sessionStorage.getItem("store") || "{}");
+  if (params.has("only")) {
+    const colors = Array.from({ length: COUNT }, (_, i) => ({ c: ["#ff0000", "#00a000", "#ffffff"][i % 3], b: 100 }));
+    const seen = { play: "", color: "", segments: {} };
+    window.store = { [`skylight_govee_outdoor_lights:${DEVICE}:paint`]: { mode: "segments", colors, at: 0, playing: "", seen } };
+  }
+  const watchers = [];
+  const states = {};
+  const entities = {};
+  let saved = null;
+
+  const add = (id, state, attributes = {}, key, extra = {}) => {
+    states[id] = { entity_id: id, state, attributes, last_updated: new Date().toISOString(), context: {} };
+    entities[id] = { entity_id: id, platform: "govee", device_id: DEVICE, labels: [], translation_key: key, ...extra };
+  };
+  add("light.outdoor_lights", "on", {
+    friendly_name: "Outdoor Lights", supported_color_modes: ["rgb", "color_temp"], color_mode: "rgb",
+    rgb_color: [255, 160, 60], brightness: 255, min_color_temp_kelvin: 2000, max_color_temp_kelvin: 9000,
+  });
+  if (params.get("segments") !== "none") {
+    const colors = params.has("blank") ? [[255, 255, 255]] : [[255, 106, 0], [255, 106, 0], [255, 106, 0], [255, 176, 0], [255, 176, 0]];
+    for (let i = 0; i < COUNT; i++) {
+      // One has been renamed, so only its unique ID says which segment it is.
+      const id = i === 4 ? "light.roof_peak" : `light.outdoor_lights_segment_${i + 1}`;
+      add(id, "on", { friendly_name: `Segment ${i + 1}`, rgb_color: colors[i % colors.length], brightness: 255 }, "govee_segment", { index: i });
+    }
+  }
+  const scenes = ["None", "Aurora", "Candlelight", "Christmas", "Fireworks", "Halloween", "Ocean & <waves>", "Rainbow", "Snowfall", "Sunset"];
+  add("select.outdoor_lights_scene", "None", { friendly_name: "Outdoor Lights Scene", options: scenes }, "govee_scene_select");
+  add("select.outdoor_lights_diy", "None", { friendly_name: "Outdoor Lights DIY scene", options: ["None", "My twinkle"] }, "govee_diy_scene_select");
+  add("select.outdoor_lights_snapshot", "unknown", { friendly_name: "Outdoor Lights Snapshot", options: ["Game day"] }, "govee_snapshot_select");
+  add("select.outdoor_lights_music", "Energetic", { friendly_name: "Outdoor Lights Music mode", options: ["Energetic", "Rhythm"] }, "govee_music_mode_select");
+  add("switch.outdoor_lights_music", "off", { friendly_name: "Outdoor Lights Music mode" }, "govee_music_mode");
+  add("switch.outdoor_lights_dreamview", "off", { friendly_name: "Outdoor Lights DreamView" }, "govee_dreamview");
+  add("number.outdoor_lights_sensitivity", "50", { friendly_name: "Outdoor Lights Music sensitivity", min: 0, max: 100, step: 1 }, "govee_music_sensitivity", { entity_category: "config" });
+  add("button.outdoor_lights_refresh", "unknown", { friendly_name: "Outdoor Lights Refresh scenes" }, "refresh_scenes", { entity_category: "config" });
+  const other = { platform: "hue", device_id: "other", translation_key: undefined };
+  add("light.garage_left", "on", { friendly_name: "Garage Left", supported_color_modes: ["color_temp"], color_mode: "color_temp", brightness: 200, color_temp_kelvin: 3000 }, undefined, other);
+  add("light.garage_right", "off", { friendly_name: "Garage Right", supported_color_modes: ["color_temp"] }, undefined, other);
+  add("light.front_porch_light_2", "on", { friendly_name: "Front Porch Light", supported_color_modes: ["rgb", "color_temp"], color_mode: "rgb", rgb_color: [255, 255, 255], brightness: 255 }, undefined, other);
+
+  const change = (id, state, attributes = {}, context = {}) => {
+    const old = states[id];
+    states[id] = { ...old, state, attributes: { ...old.attributes, ...attributes }, context, last_updated: new Date().toISOString() };
+  };
+  const MAIN = "light.outdoor_lights";
+  const nothingPlaying = (user) => {
+    change("select.outdoor_lights_scene", "None", {}, user);
+    change("select.outdoor_lights_diy", "None", {}, user);
+    change("switch.outdoor_lights_music", "off", {}, user);
+  };
+
+  async function callService(domain, service, data) {
+    window.calls.push({ action: `${domain}.${service}`, ...data });
+    document.getElementById("log").textContent += `${domain}.${service} ${JSON.stringify(data)}\n`;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    if (window.failNext) {
+      const message = window.failNext;
+      window.failNext = null;
+      throw { code: "home_assistant_error", message };
+    }
+    const user = { user_id: "me" };
+    if (domain === "govee" && service === "set_segment_color") {
+      const bad = data.segments.filter((i) => i >= COUNT);
+      if (data.device_id !== DEVICE) throw { message: "Device not found" };
+      if (bad.length) throw { message: `Outdoor Lights has ${COUNT} segments, so ${bad.join(", ")} can't be set` };
+      for (const i of data.segments) window.house[i] = data.rgb_color.join();
+      return; // and nothing else changes
+    }
+    for (const id of [].concat(data.entity_id)) {
+      if (domain === "light" && service === "turn_off") {
+        if (id === MAIN) {
+          saved = states[id].attributes;
+          nothingPlaying(user);
+          change(id, "off", { rgb_color: null, brightness: null, color_mode: null, color_temp_kelvin: null }, user);
+        } else change(id, "off", {}, user);
+      } else if (domain === "light") {
+        const attributes = states[id].state === "off" && id === MAIN && saved ? { ...saved } : {};
+        if (data.rgb_color) Object.assign(attributes, { rgb_color: data.rgb_color, color_mode: "rgb", color_temp_kelvin: null });
+        if (data.color_temp_kelvin) Object.assign(attributes, { color_temp_kelvin: data.color_temp_kelvin, color_mode: "color_temp", rgb_color: [255, 220, 180] });
+        if (data.brightness_pct) attributes.brightness = Math.round(data.brightness_pct * 2.55);
+        if (id === MAIN && (data.rgb_color || data.color_temp_kelvin)) {
+          window.house.fill(String(data.rgb_color || `${data.color_temp_kelvin}K`));
+          nothingPlaying(user);
+        }
+        change(id, "on", attributes, user);
+      } else if (domain === "select") {
+        if (id !== "select.outdoor_lights_music") nothingPlaying(user);
+        else {
+          nothingPlaying(user);
+          change("switch.outdoor_lights_music", "on", {}, user);
+        }
+        change(MAIN, "on", {}, user);
+        window.house.fill(data.option === "None" ? "255,160,60" : `scene ${data.option}`);
+        change(id, data.option, {}, user);
+      } else if (domain === "switch") {
+        change(id, states[id].state === "on" && service === "toggle" ? "off" : "on", {}, user);
+      } else if (domain === "number") change(id, String(data.value), {}, user);
+    }
+    push();
+  }
+
+  async function callWS(message) {
+    if (message.type === "config/entity_registry/get_entries") {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return Object.fromEntries(message.entity_ids.map((id) => [id, { unique_id: `AA:BB_segment_${entities[id].index}` }]));
+    }
+    if (message.type === "frontend/get_user_data") return { value: window.store[message.key] ?? null };
+    if (message.type === "frontend/set_user_data") {
+      window.saves = (window.saves || 0) + 1;
+      window.store[message.key] = JSON.parse(JSON.stringify(message.value));
+      sessionStorage.setItem("store", JSON.stringify(window.store));
+      for (const w of watchers) if (w.key === message.key) w.callback({ value: window.store[message.key] });
+      return null;
+    }
+    throw new Error(`Unknown command ${message.type}`);
+  }
+  const connection = {
+    async subscribeMessage(callback, { key }) {
+      const watcher = { callback, key };
+      watchers.push(watcher);
+      callback({ value: window.store[key] ?? null });
+      return async () => watchers.splice(watchers.indexOf(watcher), 1);
+    },
+  };
+  async function fetchWithAuth(url, options) {
+    window.uploaded = options.body.get("file");
+    return new Response(JSON.stringify({ id: "house" }), { status: 200 });
+  }
+  // Uploaded photos aren't really saved, so show the drawn house instead.
+  const hassUrl = (path) => (path.startsWith("/api/image/serve/") ? "house.svg" : path);
+  const makeHass = () => ({ states: { ...states }, entities, callService, callWS, connection, fetchWithAuth, hassUrl });
+  const push = () => {
+    const hass = makeHass();
+    for (const el of [window.card, window.editor]) if (el) el.hass = hass;
+  };
+  window.setState = (...args) => (change(...args), push());
+
+  // Just enough of Home Assistant's elements to use the card and its editor.
+  customElements.define("ha-icon", class extends HTMLElement { connectedCallback() { this.innerHTML = '<svg viewBox="0 0 24 24" width="24" height="24" style="display:block"><path fill="currentColor" d="M16.56 5.44 15.11 6.89A6 6 0 1 1 8.88 6.88L7.44 5.44A8 8 0 1 0 16.56 5.44M13 3H11V13H13"/></svg>'; } });
+  customElements.define("ha-card", class extends HTMLElement {});
+  customElements.define("ha-form", class extends HTMLElement {
+    set schema(v) { this._schema = v; this.draw(); }
+    set data(v) { this._data = v; this.draw(); }
+    get data() { return this._data; }
+    set computeLabel(v) { this._label = v; this.draw(); }
+    draw() {
+      if (!this._schema || !this._data || !this._label) return;
+      this.replaceChildren(...this._schema.map((field) => {
+        const label = document.createElement("label");
+        label.textContent = this._label(field);
+        const input = document.createElement("input");
+        input.value = this._data[field.name] ?? "";
+        input.name = field.name;
+        input.onchange = () => {
+          const value = field.selector.number && input.value ? Number(input.value) : input.value || undefined;
+          this.dispatchEvent(new CustomEvent("value-changed", { detail: { value: { ...this._data, [field.name]: value } }, bubbles: true, composed: true }));
+        };
+        label.append(input);
+        return label;
+      }));
+    }
+  });
+</script>
+<script type="module">
+  await import("../dist/skylight-govee-outdoor-lights-card.js");
+  const type = "custom:skylight-govee-outdoor-lights-card";
+  let config = params.has("empty")
+    ? { type, entity: "light.outdoor_lights" }
+    : {
+        type, entity: "light.outdoor_lights", title: "Outdoor Light Control", image: "/api/image/serve/house/original",
+        aspect_ratio: "16:9", keep_me: "unknown settings are kept",
+        runs: [
+          { name: "Left roof", segments: "1-3", points: [[7, 22], [22, 15], [43, 15]] },
+          { name: "Peak", segments: "4-9", points: [[43, 28], [59, 4], [95, 28]] },
+          { name: "Garage", segments: "15-10", lights: 24, points: [[31, 54], [98, 54]] },
+        ],
+        lights: [
+          { entity: "light.front_porch_light_2", x: 33, y: 64 },
+          { entity: "light.garage_left", x: 45, y: 66 },
+          { entity: "light.garage_right", x: 95, y: 66 },
+        ],
+      };
+  window.card = document.createElement("skylight-govee-outdoor-lights-card");
+  card.setConfig(config);
+  card.hass = makeHass();
+  document.getElementById("card").append(card);
+  window.editor = await customElements.get("skylight-govee-outdoor-lights-card").getConfigElement();
+  editor.setConfig(config);
+  editor.hass = makeHass();
+  window.configs = [];
+  editor.addEventListener("config-changed", (ev) => {
+    config = ev.detail.config;
+    window.configs.push(config);
+    card.setConfig(config);
+    editor.setConfig(config);
+  });
+  document.getElementById("editor").append(editor);
+  if (params.has("only")) {
+    document.body.style.gridTemplateColumns = "minmax(0,1fr)";
+    for (const id of ["card", "editor", "log"]) document.getElementById(id).hidden = id !== params.get("only");
+    // The fake form fields don't look like Home Assistant's.
+    editor.shadowRoot.getElementById("basics").hidden = true;
+    editor.shadowRoot.querySelector("section").style.marginTop = 0;
+  }
+  window.ready = true;
+</script>
+</body>
+</html>

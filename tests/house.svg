@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
+  <rect width="1600" height="900" fill="#3b4a63"/>
+  <rect y="780" width="1600" height="120" fill="#33452f"/>
+  <path d="M150 180 800 180 800 560 150 560Z" fill="#8d8880"/>
+  <path d="M110 190 360 130 820 130 820 200 110 200Z" fill="#4a4643"/>
+  <path d="M700 250 950 40 1500 250 1500 800 700 800Z" fill="#9a948b"/>
+  <path d="M680 260 950 20 1540 260 1500 260 950 60 720 260Z" fill="#4a4643"/>
+  <path d="M150 560 700 560 700 800 150 800Z" fill="#8d8880"/>
+  <path d="M520 440 1560 440 1600 500 480 500Z" fill="#4a4643"/>
+  <path d="M760 540H1480V800H760Z" fill="#23252b"/>
+  <path d="M560 560H660V800H560Z" fill="#e6e2da"/>
+  <g fill="#26303f" stroke="#e6e2da" stroke-width="12">
+    <path d="M340 250H470V400H340Z"/><path d="M880 230H1020V400H880Z"/>
+    <path d="M1240 270H1370V400H1240Z"/><path d="M220 600H460V740H220Z"/>
+  </g>
+</svg>
