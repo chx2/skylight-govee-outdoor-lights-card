@@ -33,15 +33,18 @@
   //
   // ?segments=none  no segment entities      ?empty=1  a new card with nothing set up
   // ?blank=1        segments start untouched (all white)
+  // ?bulbs=60       paint single bulbs. Add &model=H7050, &version=2026.11.0 or
+  //                 &guest=1 to see why they can't be painted
   // ?only=card      just the card, or ?only=editor, for the README's pictures
   // In the console: failNext = "message" makes the next action fail. `house` is what
-  // the real lights would show, and setState() changes an entity from outside the card.
+  // the real lights would show (`bulbHouse` for single bulbs), and setState() changes an entity from outside the card.
   const params = new URLSearchParams(location.search);
   const COUNT = 15;
   const DEVICE = "device1";
   window.calls = [];
   window.failNext = null;
   window.house = Array(COUNT).fill("255,255,255");
+  window.bulbHouse = null; // null when the lights aren't showing a bulb design
   window.store = JSON.parse(sessionStorage.getItem("store") || "{}");
   if (params.has("only")) {
     const colors = Array.from({ length: COUNT }, (_, i) => ({ c: ["#ff0000", "#00a000", "#ffffff"][i % 3], b: 100 }));
@@ -94,6 +97,28 @@
     change("switch.outdoor_lights_music", "off", {}, user);
   };
 
+  // Reads a bulb design back out of its frames, with the integration's checks.
+  function readBulbs(text) {
+    const frames = text.split(",").map((part) => {
+      const hex = part.replace(/[ :]/g, "");
+      if (!/^([0-9a-f]{2}){1,20}$/i.test(hex)) throw { message: `Invalid frame: ${part}` };
+      const bytes = hex.match(/../g).map((byte) => parseInt(byte, 16));
+      if (bytes.length === 20 && bytes.reduce((sum, byte) => sum ^ byte, 0)) throw { message: `Invalid checksum: ${part}` };
+      return bytes;
+    });
+    if (frames.length > 64) throw { message: "Too many frames" };
+    const activate = frames.pop();
+    if (activate.slice(0, 5).join() !== "51,5,4,37,132") throw { message: "The scene wasn't activated" };
+    const data = frames.flatMap((frame) => frame.slice(2, 19));
+    const ordered = frames.every((f, i) => f[0] === 0xa3 && f[1] === (i === frames.length - 1 ? 0xff : i));
+    const [, total, type, blocks, length] = data;
+    const count = data[20];
+    if (!ordered || total !== frames.length || type !== 2 || blocks !== 1 || length !== 23 + 3 * count) {
+      throw { message: "The scene's data is wrong" };
+    }
+    return Array.from({ length: count }, (_, i) => data.slice(21 + 3 * i, 24 + 3 * i).join());
+  }
+
   async function callService(domain, service, data) {
     window.calls.push({ action: `${domain}.${service}`, ...data });
     document.getElementById("log").textContent += `${domain}.${service} ${JSON.stringify(data)}\n`;
@@ -109,7 +134,14 @@
       if (data.device_id !== DEVICE) throw { message: "Device not found" };
       if (bad.length) throw { message: `Outdoor Lights has ${COUNT} segments, so ${bad.join(", ")} can't be set` };
       for (const i of data.segments) window.house[i] = data.rgb_color.join();
+      window.bulbHouse = null;
       return; // and nothing else changes
+    }
+    if (domain === "govee" && service === "send_raw_ptreal") {
+      if (params.has("guest")) throw { message: "Unauthorized" };
+      if (data.device_id !== DEVICE) throw { message: "Device not found" };
+      window.bulbHouse = readBulbs(data.frame);
+      return; // nothing else changes here either
     }
     for (const id of [].concat(data.entity_id)) {
       if (domain === "light" && service === "turn_off") {
@@ -125,6 +157,7 @@
         if (data.brightness_pct) attributes.brightness = Math.round(data.brightness_pct * 2.55);
         if (id === MAIN && (data.rgb_color || data.color_temp_kelvin)) {
           window.house.fill(String(data.rgb_color || `${data.color_temp_kelvin}K`));
+          window.bulbHouse = null;
           nothingPlaying(user);
         }
         change(id, "on", attributes, user);
@@ -136,6 +169,7 @@
         }
         change(MAIN, "on", {}, user);
         window.house.fill(data.option === "None" ? "255,160,60" : `scene ${data.option}`);
+        window.bulbHouse = null;
         change(id, data.option, {}, user);
       } else if (domain === "switch") {
         change(id, states[id].state === "on" && service === "toggle" ? "off" : "on", {}, user);
@@ -149,6 +183,7 @@
       await new Promise((resolve) => setTimeout(resolve, 100));
       return Object.fromEntries(message.entity_ids.map((id) => [id, { unique_id: `AA:BB_segment_${entities[id].index}` }]));
     }
+    if (message.type === "manifest/get") return { version: params.get("version") || "2026.11.3" };
     if (message.type === "frontend/get_user_data") return { value: window.store[message.key] ?? null };
     if (message.type === "frontend/set_user_data") {
       window.saves = (window.saves || 0) + 1;
@@ -173,7 +208,10 @@
   }
   // Uploaded photos aren't really saved, so show the drawn house instead.
   const hassUrl = (path) => (path.startsWith("/api/image/serve/") ? "house.svg" : path);
-  const makeHass = () => ({ states: { ...states }, entities, callService, callWS, connection, fetchWithAuth, hassUrl });
+  const devices = { [DEVICE]: { model: params.get("model") || "H705E" } };
+  const services = { govee: { set_segment_color: {}, send_raw_ptreal: {} } };
+  const user = { is_admin: !params.has("guest") };
+  const makeHass = () => ({ states: { ...states }, entities, devices, services, user, callService, callWS, connection, fetchWithAuth, hassUrl });
   const push = () => {
     const hass = makeHass();
     for (const el of [window.card, window.editor]) if (el) el.hass = hass;
@@ -225,6 +263,7 @@
           { entity: "light.garage_right", x: 95, y: 66 },
         ],
       };
+  if (params.has("bulbs")) config.bulbs = Number(params.get("bulbs"));
   window.card = document.createElement("skylight-govee-outdoor-lights-card");
   card.setConfig(config);
   card.hass = makeHass();
