@@ -6,7 +6,8 @@ import vm from "node:vm";
 
 const source = readFileSync(new URL("../dist/skylight-govee-outdoor-lights-card.js", import.meta.url), "utf8");
 const names = `parseSegments, formatSegments, spotsAlong, dotsFor, shareSegments, makePattern, planWrites, designYaml,
-  reconcile, hsToRgb, rgbToHs, kelvinToHex, parseAspect, imageUrl, SETTLE_TIME`;
+  reconcile, hsToRgb, rgbToHs, kelvinToHex, parseAspect, imageUrl, SETTLE_TIME, bulbRuns, bulbDotsFor,
+  bulbFrames, bulbDesignYaml, isAtLeast`;
 const context = { HTMLElement: class {}, customElements: { get: () => true }, window: {}, console: { info() {} } };
 vm.runInNewContext(`${source}\nglobalThis.card = { ${names} };`, context);
 const card = context.card;
@@ -106,6 +107,102 @@ test("photo settings", () => {
   assert.equal(card.imageUrl(null, {}), "");
 });
 
+// ── Painting single bulbs ──
+
+// These are the commands that worked on a real H705E with 60 bulbs.
+const SIX_MARKERS =
+  "A3 00 01 0D 02 01 CB 00 03 03 00 00 01 FF FF 00 80 14 14 E6, A3 01 01 00 14 3C FF 00 00 00 FF 00 00 00 FF FF FF FF 00 8B, " +
+  "A3 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 A1, A3 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 A0, " +
+  "A3 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 A7, A3 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 A6, " +
+  "A3 06 00 00 00 00 00 00 FF FF 00 00 00 00 00 00 00 00 00 A5, A3 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 A4, " +
+  "A3 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 AB, A3 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 AA, " +
+  "A3 0A 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 A9, A3 0B 00 00 00 00 00 00 00 00 00 00 00 FF 00 FF 00 00 80 28, " +
+  "A3 FF 00 00 80 00 00 00 00 00 00 00 00 00 00 00 00 00 00 DC, 33 05 04 25 84 00 00 00 00 00 00 00 00 00 00 00 00 00 00 93";
+const EVERY_BULB =
+  "A3 00 01 0D 02 01 CB 00 03 03 00 00 01 FF FF 00 80 14 14 E6, A3 01 01 00 14 3C FF FF FF FF 00 00 FF 00 00 FF 00 00 FF 74, " +
+  "A3 02 00 00 FF 00 00 FF 00 00 FF 00 00 FF 00 00 FF 00 00 5E, A3 03 FF FF FF FF FF 00 FF FF 00 FF FF 00 FF FF 00 FF FF 5F, " +
+  "A3 04 00 FF FF 00 FF FF 00 FF FF 00 FF FF 00 FF FF FF 00 58, A3 05 FF 00 00 FF 00 00 FF 00 00 FF 00 00 FF 00 00 FF 00 A6, " +
+  "A3 06 00 FF 00 00 FF 00 00 FF 00 FF FF FF 00 FF FF 00 FF 5A, A3 07 FF 00 FF FF 00 FF FF 00 FF FF 00 FF FF 00 FF FF 00 5B, " +
+  "A3 08 FF FF 00 FF FF FF FF FF 00 00 FF 00 00 FF 00 00 FF AB, A3 09 00 00 FF 00 00 FF 00 00 FF 00 00 FF 00 00 FF 00 00 55, " +
+  "A3 0A FF FF FF FF FF 00 FF FF 00 FF FF 00 FF FF 00 FF FF 56, A3 0B 00 FF FF 00 FF FF 00 FF FF 00 FF FF 00 FF 00 00 80 D7, " +
+  "A3 FF 00 00 80 00 00 00 00 00 00 00 00 00 00 00 00 00 00 DC, 33 05 04 25 84 00 00 00 00 00 00 00 00 00 00 00 00 00 00 93";
+const STILL_RGB =
+  "A3 00 01 03 02 01 20 00 03 03 00 00 01 FF FF 00 80 14 14 03, A3 01 01 00 14 03 FF 00 00 00 FF 00 00 00 FF 00 00 80 00 CB, " +
+  "A3 FF 00 80 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 DC, 33 05 04 25 84 00 00 00 00 00 00 00 00 00 00 00 00 00 00 93";
+
+const markers = () => {
+  const colors = Array(60).fill("#000000");
+  colors.splice(0, 4, "#ff0000", "#00ff00", "#0000ff", "#ffffff");
+  colors[29] = "#ffff00";
+  colors[59] = "#ff00ff";
+  return colors;
+};
+
+test("bulb designs make the commands that worked on real lights", () => {
+  assert.equal(card.bulbFrames(["#ff0000", "#00ff00", "#0000ff"]), STILL_RGB);
+  assert.equal(card.bulbFrames(markers()), SIX_MARKERS);
+  const sets = ["#ff0000", "#ffff00", "#00ff00", "#00ffff", "#0000ff", "#ff00ff"];
+  assert.equal(card.bulbFrames(sets.flatMap((color) => ["#ffffff", ...Array(9).fill(color)])), EVERY_BULB);
+});
+
+test("every size of bulb design makes complete frames", () => {
+  for (let count = 1; count <= 77; count++) {
+    const frames = card.bulbFrames(Array(count).fill("#123456")).split(", ").map((f) => f.split(" ").map((b) => parseInt(b, 16)));
+    for (const frame of frames) {
+      assert.equal(frame.length, 20);
+      assert.equal(frame.reduce((sum, byte) => sum ^ byte, 0), 0);
+    }
+    const data = frames.slice(0, -1);
+    assert.equal(data[0][3], data.length);
+    assert.equal(data.at(-1)[1], 0xff);
+    const stream = data.flatMap((frame) => frame.slice(2, 19));
+    assert.equal(stream[4], 23 + 3 * count); // the block's length
+    assert.equal(stream[20], count);
+    same(stream.slice(21 + 3 * count, 28 + 3 * count), [0, 0, 0x80, 0, 0, 0x80, 0]);
+  }
+});
+
+test("bulb designs that can't be sent are refused", () => {
+  assert.throws(() => card.bulbFrames([]), /from 1 to 77/);
+  assert.throws(() => card.bulbFrames(Array(78).fill("#ffffff")), /from 1 to 77/);
+  assert.throws(() => card.bulbFrames(["#ffffff", "red"]), /color/);
+});
+
+test("bulb designs can be used in an automation, dimmed", () => {
+  const yaml = card.bulbDesignYaml("light.roof", "abc", [{ c: "#ff0000", b: 50 }]);
+  assert.match(yaml, /action: govee\.send_raw_ptreal\n {2}data:\n {4}device_id: abc\n {4}frame: "A3 /);
+  assert.match(yaml, /entity_id: light\.roof/);
+  assert.ok(yaml.includes(card.bulbFrames(["#800000"])));
+});
+
+test("bulbs follow the segments when there are four on each", () => {
+  const bulbs = (runs, segments, count) => card.bulbRuns(runs, segments, count, 1).map((run) => run.bulbs);
+  same(bulbs([{ segments: "1-9" }, { segments: "15-10" }], 15, 60), ["1-36", "60-37"]);
+  same(bulbs([{ segments: "3" }, { segments: "1, 5" }, {}], 15, 60), ["9-12", "1-4, 17-20", ""]);
+});
+
+test("otherwise bulbs are shared out by length, unless they've been numbered", () => {
+  const line = { segments: "1-5", points: [[0, 0], [50, 0]] };
+  same(card.bulbRuns([line, line], 27, 60, 1), [{ ...line, bulbs: "1-30" }, { ...line, bulbs: "31-60" }]);
+  const numbered = [{ ...line, bulbs: "60-58" }, line];
+  same(card.bulbRuns(numbered, 15, 60, 1), numbered);
+});
+
+test("every bulb gets one dot, in order", () => {
+  const run = { segments: "1", lights: 50, bulbs: "60-58, 70", points: [[0, 0], [100, 0]] };
+  same(card.bulbDotsFor(run, 60, 1).map((d) => [d.x, d.segment]), [[0, 59], [50, 58], [100, 57]]);
+  same(card.bulbDotsFor({ ...run, bulbs: undefined }, 60, 1), []);
+});
+
+test("integration versions are compared as numbers", () => {
+  for (const version of ["2026.11.1", "2026.11.10", "2026.12.0", "2027.1.0", "2026.11.1b2"]) {
+    assert.equal(card.isAtLeast(version, "2026.11.1"), true, version);
+  }
+  for (const version of ["2026.11.0", "2026.9.20", "2026.11", "", "nope", undefined]) {
+    assert.equal(card.isAtLeast(version, "2026.11.1"), false, String(version));
+  }
+});
+
 // ── Noticing changes made outside the card ──
 
 const now = (changes = {}) => ({
@@ -188,4 +285,19 @@ test("a new main color replaces painted colors, but Govee's late reports don't",
 test("nothing is learned while the light is off", () => {
   const before = painted();
   assert.equal(card.reconcile(before, now({ on: false, play: "", color: "", rgb: "" }), 2), before);
+});
+
+test("a bulb design stays until something else is shown", () => {
+  const at = 1e12;
+  const bulbs = [{ c: "#ff0000", b: 100 }];
+  const shown = (changes) => card.reconcile(painted({ mode: "bulbs", bulbs, at }), now(changes), 2);
+  assert.equal(shown({}).mode, "bulbs");
+  same(shown({}).bulbs, bulbs);
+  const red = { rgb: "#ff0000", color: "rgb:#ff0000" };
+  assert.equal(shown({ ...red, changedAt: at + 5000 }).mode, "bulbs");
+  assert.equal(shown({ ...red, changedAt: at + 5000, byUser: true }).mode, "solid");
+  assert.equal(shown({ play: "select.scene|Aurora" }).mode, "scene");
+  const changed = shown({ segments: { 0: "on|#123456|100", 1: "on|#ffffff|100" } });
+  assert.equal(changed.mode, "segments");
+  same(changed.bulbs, bulbs); // still there to show again
 });

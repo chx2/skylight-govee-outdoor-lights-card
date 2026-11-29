@@ -11,6 +11,8 @@
  *       segments: 1-9                # 9-1 reverses it; 1-3, 7 works too
  *       lights: 27                   # dots to draw (default: 3 per segment)
  *       points: [[23, 20], [53, 3], [75, 15]]   # % across, % down
+ *       bulbs: 1-36                  # with the top-level bulbs setting
+ *   bulbs: 60                        # experimental, H705E only: paint single bulbs
  *   lights:                          # other lights to place on the photo
  *     - { entity: light.garage_left, x: 42, y: 63 }
  *
@@ -26,6 +28,11 @@ const DEFAULT_SEGMENTS = 15;
 const MAX_SEGMENTS = 255;
 const DOTS_PER_SEGMENT = 3;
 const MAX_DOTS = 600;
+// Painting single bulbs (experimental). Only tested on an H705E with 60 bulbs.
+const BULB_MODELS = ["H705E"];
+const BULB_VERSION = "2026.11.1"; // the first integration that sends several frames together
+const MAX_BULBS = 77; // the scene's length has to fit in one byte
+const BULBS_PER_SEGMENT = 4;
 const WARM_WHITE = "#ffb46b";
 const DEFAULT_PRESETS = ["#ff0000", "#ff6a00", "#ffb000", "#ffffff", "#00ff00", "#0040ff", "#8000ff", "#ff2d95"];
 const PALETTES = [
@@ -178,22 +185,44 @@ function dotsFor(run, count, aspect) {
 }
 
 // Share segments 1 to `count` out between the lines, by how long each one is.
-function shareSegments(runs, count, aspect) {
+// `field` can be "bulbs" to number those instead.
+function shareSegments(runs, count, aspect, field = "segments") {
   const lengths = runs.map((run) => lineLength(validPoints(run), aspect));
   const total = lengths.reduce((sum, n) => sum + n, 0);
   if (!total) return runs;
   let soFar = 0;
   let next = 0;
   return runs.map((run, i) => {
-    if (!lengths[i] || next >= count) return { ...run, segments: "" };
+    if (!lengths[i] || next >= count) return { ...run, [field]: "" };
     soFar += lengths[i];
     const drawnAfter = lengths.slice(i + 1).filter(Boolean).length;
     const latest = Math.max(next + 1, count - drawnAfter);
     const end = drawnAfter ? clamp(Math.round((count * soFar) / total), next + 1, latest) : count;
-    const segments = formatSegments(range(end - next).map((n) => next + n));
+    const numbers = formatSegments(range(end - next).map((n) => next + n));
     next = end;
-    return { ...run, segments };
+    return { ...run, [field]: numbers };
   });
+}
+
+// The lines with their bulbs numbered. Until someone numbers them by hand, they
+// follow the segments if each one has four bulbs, or else how long each line is.
+function bulbRuns(runs, segments, bulbs, aspect) {
+  if (runs.some((run) => run?.bulbs !== undefined)) return runs;
+  if (bulbs !== segments * BULBS_PER_SEGMENT) return shareSegments(runs, bulbs, aspect, "bulbs");
+  return runs.map((run) => {
+    const list = parseSegments(run.segments, segments);
+    const numbers = list.flatMap((segment, i) => {
+      const backwards = i + 1 < list.length ? list[i + 1] < segment : i > 0 && segment < list[i - 1];
+      const four = range(BULBS_PER_SEGMENT).map((n) => segment * BULBS_PER_SEGMENT + n);
+      return backwards ? four.reverse() : four;
+    });
+    return { ...run, bulbs: formatSegments(numbers) };
+  });
+}
+
+// One dot for each bulb on a line.
+function bulbDotsFor(run, count, aspect) {
+  return dotsFor({ ...run, segments: run.bulbs, lights: parseSegments(run.bulbs, count).length }, count, aspect);
 }
 
 function makePattern(kind, colors, length, block = 1, random = Math.random) {
@@ -249,6 +278,63 @@ function designYaml(entity, deviceId, segments) {
   return lines.join("\n");
 }
 
+// ── Painting single bulbs ────────────────────────────────────────────────
+//
+// Segments are the smallest part Govee's API can paint. A scene can colour every
+// bulb, so this sends the H705E's own "A&M" scene (type 2) with its colours
+// replaced, one for each bulb, and its movement turned off. It's undocumented:
+// the bytes below are the ones that worked on real lights, so don't change them
+// without trying them on real lights too.
+
+const BULB_SCENE = 33829;
+const BULB_HEAD = [0x00, 0x03, 0x03, 0x00, 0x00, 0x01, 0xff, 0xff, 0x00, 0x80, 0x14, 0x14, 0x01, 0x00, 0x14];
+const BULB_STILL = [0x00, 0x00, 0x80, 0x00, 0x00, 0x80, 0x00];
+
+// 20 bytes, the last one a checksum, as text for govee.send_raw_ptreal.
+function bulbFrame(bytes) {
+  const frame = [...bytes, ...Array(19 - bytes.length).fill(0)];
+  return [...frame, frame.reduce((sum, byte) => sum ^ byte, 0)]
+    .map((byte) => byte.toString(16).padStart(2, "0").toUpperCase())
+    .join(" ");
+}
+
+// The frames that show one colour on each bulb, starting at the controller.
+// They only work when they're sent together.
+function bulbFrames(colors) {
+  if (!colors.length || colors.length > MAX_BULBS) throw new Error(`The number of bulbs must be from 1 to ${MAX_BULBS}.`);
+  if (!colors.every(isHex)) throw new Error("Every bulb needs a color.");
+  const block = [...BULB_HEAD, colors.length, ...colors.flatMap(hexToRgb), ...BULB_STILL];
+  const scene = [1, block.length, ...block];
+  const size = 17;
+  const total = Math.ceil((scene.length + 3) / size);
+  const data = [1, total, 2, ...scene];
+  const frames = range(total).map((i) =>
+    bulbFrame([0xa3, i === total - 1 ? 0xff : i, ...data.slice(i * size, (i + 1) * size)])
+  );
+  return [...frames, bulbFrame([0x33, 0x05, 0x04, BULB_SCENE & 0xff, BULB_SCENE >> 8])].join(", ");
+}
+
+// The same as designYaml, for a bulb design.
+function bulbDesignYaml(entity, deviceId, bulbs) {
+  return [
+    "- action: light.turn_on",
+    "  target:",
+    `    entity_id: ${entity}`,
+    "- action: govee.send_raw_ptreal",
+    "  data:",
+    `    device_id: ${deviceId}`,
+    `    frame: "${bulbFrames(bulbs.map(shown))}"`,
+  ].join("\n");
+}
+
+// Whether version `a` is `b` or newer, such as "2026.11.3" and "2026.11.1".
+function isAtLeast(a, b) {
+  const parts = (version) => (String(version ?? "").match(/^\d+(?:\.\d+)+/)?.[0] || "").split(".").map(Number);
+  const [have, need] = [parts(a), parts(b)];
+  for (let i = 0; i < need.length; i++) if ((have[i] || 0) !== need[i]) return (have[i] || 0) > need[i];
+  return true;
+}
+
 // ── What the lights are showing ──────────────────────────────────────────
 //
 // Govee never reports segment colours, and painting segments doesn't change any
@@ -259,6 +345,7 @@ function designYaml(entity, deviceId, segments) {
 // restores every entity, doesn't look like a change.
 //
 //   mode: "segments" (painted) | "solid" (one colour) | "scene" (Govee is animating)
+//       | "bulbs" (a bulb design, kept in "bulbs"; no entity changes for these either)
 
 function reconcile(paint, now, count) {
   if (!now.on) return paint; // scenes and colours read as empty while the light is off
@@ -296,7 +383,7 @@ function reconcile(paint, now, count) {
   } else if (playChanged && paint.mode === "scene") {
     next.mode = "solid";
   } else if (now.color && before.color && now.color !== before.color && now.color !== "rgb:#000000" && !now.play) {
-    const settling = paint.mode === "segments" && !now.byUser && now.changedAt - (paint.at || 0) < SETTLE_TIME;
+    const settling = ["segments", "bulbs"].includes(paint.mode) && !now.byUser && now.changedAt - (paint.at || 0) < SETTLE_TIME;
     if (!settling) next.mode = "solid";
   }
   if (!now.color) next.seen.color = before.color;
@@ -341,6 +428,17 @@ class GoveeDevice {
       );
       this._findSegments();
     }
+    if (this.bulbs && this.version === undefined) this._findVersion();
+  }
+
+  async _findVersion() {
+    this.version = null; // being looked up
+    try {
+      this.version = String((await this.hass.callWS({ type: "manifest/get", integration: "govee" }))?.version || "");
+    } catch (err) {
+      this.version = "";
+    }
+    this._onFound?.();
   }
 
   // Segment entities can be renamed. Their unique ID has the real number, but
@@ -382,6 +480,25 @@ class GoveeDevice {
   get count() {
     const set = Math.round(Number(this.config.segments));
     return clamp(set > 0 ? set : this.foundCount || DEFAULT_SEGMENTS, 1, MAX_SEGMENTS);
+  }
+  // How many bulbs can be painted, or 0 when that's turned off.
+  get bulbs() {
+    const set = Math.round(Number(this.config.bulbs));
+    return set >= 1 && set <= MAX_BULBS ? set : 0;
+  }
+  // Why single bulbs can't be painted. "" when they can.
+  get bulbProblem() {
+    if (!this.bulbs) return `The number of bulbs must be from 1 to ${MAX_BULBS}.`;
+    if (!this.main || !this.deviceId) return "Choose your Govee light first.";
+    const model = String(this.hass.devices?.[this.deviceId]?.model || "").toUpperCase();
+    if (!BULB_MODELS.includes(model)) return `Painting bulbs only works on the ${BULB_MODELS.join(", ")}.`;
+    if (!this.hass.user?.is_admin) return "Only Home Assistant administrators can paint bulbs.";
+    if (this.version === null || this.version === undefined) return "Checking the Govee integration…";
+    if (!this.version) return "The Govee integration's version couldn't be checked. Reload the page to try again.";
+    if (!isAtLeast(this.version, BULB_VERSION) || !this.hass.services?.govee?.send_raw_ptreal) {
+      return `Painting bulbs needs version ${BULB_VERSION} or newer of the Govee integration.`;
+    }
+    return "";
   }
   get main() {
     return this.hass.states[this.entity];
@@ -469,6 +586,10 @@ class GoveeDevice {
   }
   paint(segments, hex) {
     return this.call("govee", "set_segment_color", { device_id: this.deviceId, segments, rgb_color: hexToRgb(hex) });
+  }
+  // Every bulb is sent at once, because the lights keep them as one scene.
+  async showBulbs(colors) {
+    return this.call("govee", "send_raw_ptreal", { device_id: this.deviceId, frame: bulbFrames(colors) });
   }
   // Play something in the form `play` gives.
   start(play) {
@@ -584,6 +705,8 @@ const CARD_CSS = `
   .strip.many { flex-wrap:wrap; }
   .strip.many button { flex:0 0 calc((100% - 22px) / 12); }
   .strip button[aria-pressed=true] { border-color:var(--primary-color); }
+  .modes { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:10px 16px 0; }
+  .modes .btn { min-height:36px; padding:4px 12px; }
   .picks { display:flex; flex-wrap:wrap; gap:6px; padding:10px 16px; }
   .picks .btn { min-height:36px; padding:4px 12px; max-width:100%; overflow-wrap:anywhere; }
   .status { padding:0 16px 10px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-height:32px; }
@@ -648,6 +771,11 @@ const SKELETON = `
       <div id="dots"></div>
       <div class="badge" id="badge" hidden></div>
     </div>
+    <div class="modes" id="modes" role="group" aria-label="What to paint" hidden>
+      <button class="btn" data-view="segments">Segments</button>
+      <button class="btn" data-view="bulbs">Bulbs (experimental)</button>
+      <span class="muted" id="bulb-note" hidden></span>
+    </div>
     <div class="strip" id="strip" role="group" aria-label="Segments"></div>
     <div class="picks" id="picks" role="group" aria-label="Quick selection"></div>
     <div class="status" id="status" aria-live="polite">
@@ -656,6 +784,7 @@ const SKELETON = `
       <button class="btn" id="retry" hidden>Try again</button>
       <button class="btn" id="restore" hidden>Bring back my colors</button>
       <button class="btn" id="undo" hidden>Undo</button>
+      <button class="btn main" id="apply" hidden>Apply to lights</button>
     </div>
     <div class="tabs" id="tabs" role="tablist"></div>
     <div class="panel" id="panel" role="tabpanel"></div>
@@ -685,11 +814,13 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._device = new GoveeDevice(() => this._update());
-    this._picked = new Set(); // "s:<segment>" and "e:<entity>"
+    this._picked = new Set(); // "s:<segment>", "b:<bulb>" and "e:<entity>"
     this._paint = null; // null until it has been loaded
     this._sent = []; // the colour each segment was last sent; null when unknown
-    this._undo = [];
-    this._designs = [];
+    this._draft = null; // bulb colours that haven't been applied
+    this._applying = null; // the bulb design being sent
+    this._undo = { segments: [], bulbs: [] };
+    this._saved = { segments: [], bulbs: [] };
     this._tab = "color";
     this._pattern = { kind: "repeat", colors: [...PALETTES[0][1]], block: 1 };
     this._hold = {};
@@ -749,9 +880,12 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
       this._dirty = false;
       this._paint = null;
       this._sent = [];
-      this._undo = [];
+      this._draft = null;
+      this._applying = null;
+      this._chosenView = null;
+      this._undo = { segments: [], bulbs: [] };
       this._picked.clear();
-      this._designs = [];
+      this._saved = { segments: [], bulbs: [] };
     }
     const current = () => this._watching === id;
     const start = async (name, callback) => {
@@ -763,13 +897,15 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
         if (current()) callback(null); // the card still works, but won't remember
       }
     };
+    const loadDesigns = (view) => (value) => {
+      this._saved[view] = listOf(value).filter((d) => d?.name && Array.isArray(d.colors));
+      if (this._tab === "saved" && this._view === view) this._drawPanel();
+    };
     this._stops = [];
     await Promise.all([
       start("paint", (value) => this._loadPaint(value)),
-      start("designs", (value) => {
-        this._designs = listOf(value).filter((d) => d?.name && Array.isArray(d.colors));
-        if (this._tab === "saved") this._drawPanel();
-      }),
+      start("designs", loadDesigns("segments")),
+      start("bulb_designs", loadDesigns("bulbs")),
     ]);
   }
   _unwatch() {
@@ -781,11 +917,12 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
   _loadPaint(value) {
     // Home Assistant tells every tab about a save, including the one that made it.
     if (this._saving.delete(JSON.stringify(value))) return;
-    if (this._dirty || this._flushing) return; // what's on screen here is newer
+    if (this._dirty || this._flushing || this._applying) return; // what's on screen here is newer
     const stored = value && typeof value === "object" ? value : {};
     this._paint = {
-      mode: ["segments", "solid", "scene"].includes(stored.mode) ? stored.mode : "solid",
+      mode: ["segments", "solid", "scene", "bulbs"].includes(stored.mode) ? stored.mode : "solid",
       colors: Array.isArray(stored.colors) ? stored.colors.map(cleanSegment) : null,
+      ...(Array.isArray(stored.bulbs) && { bulbs: stored.bulbs.map(cleanSegment) }),
       at: Number(stored.at) || 0,
       playing: String(stored.playing || ""),
       seen: stored.seen && typeof stored.seen === "object" ? stored.seen : null,
@@ -815,6 +952,7 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     clearTimeout(this._timer);
     this._timer = null;
     this._dirty = false;
+    this._applying = null;
     this._error = "";
     this._paint = { ...this._paint, mode, playing };
     this._markSent();
@@ -850,6 +988,38 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     return fitSegments(paint.colors, this._count, "#ffffff");
   }
 
+  // What's being painted: "segments", or "bulbs" if that's set up and possible.
+  get _view() {
+    if (!this._device.bulbs || this._device.bulbProblem) return "segments";
+    return this._chosenView || (this._paint?.mode === "bulbs" ? "bulbs" : "segments");
+  }
+  get _onBulbs() {
+    return this._view === "bulbs";
+  }
+  // Bulb changes stay on the picture until they're applied.
+  get _bulbs() {
+    const list = this._draft || this._paint?.bulbs;
+    if (!list) return range(this._device.bulbs).map(() => ({ c: this._solid, b: 100 }));
+    return fitSegments(list, this._device.bulbs, "#000000");
+  }
+  get _pending() {
+    const colors = (list) => JSON.stringify(listOf(list).map(shown));
+    return this._paint?.mode !== "bulbs" || colors(this._bulbs) !== colors(this._paint.bulbs);
+  }
+  // The segments or bulbs being painted. Both are kept the same way.
+  get _size() {
+    return this._onBulbs ? this._device.bulbs : this._count;
+  }
+  get _parts() {
+    return this._onBulbs ? this._bulbs : this._segments;
+  }
+  get _noun() {
+    return this._onBulbs ? "bulb" : "segment";
+  }
+  get _designs() {
+    return this._saved[this._view];
+  }
+
   _holdValue(values) {
     for (const [name, value] of Object.entries(values)) this._hold[name] = { value, until: Date.now() + HOLD_TIME };
     clearTimeout(this._holdTimer);
@@ -862,16 +1032,17 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
 
   // ── Selecting ──
 
-  get _pickedSegments() {
-    return range(this._count).filter((i) => this._picked.has(`s:${i}`));
+  get _pickedParts() {
+    const prefix = this._noun[0];
+    return range(this._size).filter((i) => this._picked.has(`${prefix}:${i}`));
   }
   get _pickedLamps() {
     return this._lamps.map((l) => l.entity).filter((id) => this._picked.has(`e:${id}`));
   }
   // With nothing selected, changes are for the whole string.
   get _whole() {
-    const segments = this._pickedSegments.length;
-    return segments === this._count || (!segments && !this._pickedLamps.length);
+    const parts = this._pickedParts.length;
+    return parts === this._size || (!parts && !this._pickedLamps.length);
   }
   _pick(keys, on) {
     for (const key of keys) {
@@ -902,16 +1073,28 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     this._refresh();
   }
 
-  // Change some segments on screen, then send them shortly after.
+  // Change some segments or bulbs on screen. Segments are sent shortly after.
   _change(update) {
-    const before = this._segments;
-    this._undo.push(before);
-    if (this._undo.length > 30) this._undo.shift();
-    this._setSegments(update(before.map((s) => ({ ...s }))));
+    const before = this._parts;
+    const undo = this._undo[this._view];
+    undo.push(before);
+    if (undo.length > 30) undo.shift();
+    this._setParts(update(before.map((s) => ({ ...s }))));
+  }
+  _setParts(colors) {
+    if (!this._onBulbs) return this._setSegments(colors);
+    this._draft = colors;
+    this._error = "";
+    return this._refresh();
   }
   _setSegments(colors) {
     if (!this._paint) return;
     const wasSegments = this._paint.mode === "segments";
+    if (this._applying) {
+      // Every segment needs sending again after a bulb design.
+      this._applying = null;
+      this._sent = [];
+    }
     if (!wasSegments && !this._flushing) this._sent = [];
     this._paint = { ...this._paint, mode: "segments", playing: "", colors };
     this._dirty = true;
@@ -948,13 +1131,7 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
       }
       if (this._dirty) {
         this._dirty = false;
-        const { on, changedAt, byUser, ...seen } = this._device.snapshot();
-        const before = this._paint.seen;
-        this._paint = {
-          ...this._paint,
-          at: Date.now(),
-          seen: { ...seen, color: seen.color || before?.color || "", segments: { ...before?.segments, ...seen.segments } },
-        };
+        this._paint = { ...this._paint, at: Date.now(), seen: this._seenNow() };
         this._savePaint();
       }
     } catch (err) {
@@ -966,17 +1143,63 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     this._refresh();
   }
 
+  // What the entities say, to notice later changes against.
+  _seenNow() {
+    const { on, changedAt, byUser, ...seen } = this._device.snapshot();
+    const before = this._paint.seen;
+    return { ...seen, color: seen.color || before?.color || "", segments: { ...before?.segments, ...seen.segments } };
+  }
+
+  // Send the bulbs on the picture. It only counts as showing once it's been sent.
+  async _applyBulbs() {
+    if (!this._interactive || !this._onBulbs || this._applying) return;
+    const bulbs = this._bulbs;
+    const job = {};
+    this._applying = job;
+    // Segment changes that are still waiting would paint over the bulbs.
+    clearTimeout(this._timer);
+    this._timer = null;
+    this._dirty = false;
+    this._sent = [];
+    this._error = "";
+    this._retry = null;
+    this._refresh();
+    try {
+      await this._run(async () => {
+        // Something else may have been chosen while this was waiting.
+        if (this._applying !== job) return;
+        if (this._device.main?.state !== "on") {
+          this._holdValue({ on: true });
+          await this._device.turnOn();
+        }
+        if (this._applying === job) await this._device.showBulbs(bulbs.map(shown));
+      });
+      if (this._applying !== job) return;
+      this._paint = { ...this._paint, mode: "bulbs", playing: "", bulbs, at: Date.now(), seen: this._seenNow() };
+      // Keep anything that was painted while this was being sent.
+      if (JSON.stringify(this._draft) === JSON.stringify(bulbs)) this._draft = null;
+      this._savePaint();
+    } catch (err) {
+      if (this._applying !== job) return;
+      this._hold = {};
+      this._error = errorText(err);
+      this._retry = () => this._applyBulbs();
+    }
+    this._applying = null;
+    this._refresh();
+  }
+
   _setColor(hex, kelvin) {
-    const segments = this._pickedSegments;
+    const parts = this._pickedParts;
     const lamps = this._pickedLamps;
     const light = kelvin ? { color_temp_kelvin: kelvin } : { rgb_color: hexToRgb(hex) };
-    if (this._whole) {
+    if (this._whole && !this._onBulbs) {
       if (this._paint) this._setMode("solid");
       this._holdValue({ color: hex, on: true });
       this._send(() => this._device.turnOn(light));
-    } else if (segments.length) {
+    } else if (this._whole || parts.length) {
       this._change((all) => {
-        for (const i of segments) all[i] = { c: hex, b: all[i].b || 100 };
+        for (const i of parts.length ? parts : range(all.length)) all[i] = { c: hex, b: all[i].b || 100 };
         return all;
       });
     }
@@ -985,13 +1208,13 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
   }
 
   _setBrightness(percent) {
-    const segments = this._pickedSegments;
+    const parts = this._pickedParts;
     if (this._whole) {
       this._holdValue({ brightness: percent, on: true });
       this._send(() => this._device.turnOn({ brightness_pct: percent }));
-    } else if (segments.length) {
+    } else if (parts.length) {
       this._change((all) => {
-        for (const i of segments) all[i].b = percent;
+        for (const i of parts) all[i].b = percent;
         return all;
       });
     }
@@ -1001,7 +1224,7 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
 
   _togglePower() {
     const turnOn = !this._pickedOn;
-    const segments = this._pickedSegments;
+    const parts = this._pickedParts;
     const lamps = this._pickedLamps;
     if (this._whole) {
       if (!turnOn && (this._dirty || this._timer)) {
@@ -1014,9 +1237,9 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
       }
       this._holdValue({ on: turnOn });
       this._send(() => (turnOn ? this._device.turnOn() : this._device.turnOff()));
-    } else if (segments.length) {
+    } else if (parts.length) {
       this._change((all) => {
-        for (const i of segments) all[i].b = turnOn ? all[i].b || 100 : 0;
+        for (const i of parts) all[i].b = turnOn ? all[i].b || 100 : 0;
         return all;
       });
     }
@@ -1028,8 +1251,9 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
   get _pickedOn() {
     const lampOn = this._pickedLamps.some((id) => this._hass.states[id]?.state === "on");
     if (this._whole) return this._isOn;
-    const segments = this._segments;
-    return lampOn || (this._isOn && this._pickedSegments.some((i) => segments[i].b > 0));
+    const parts = this._parts;
+    const showing = this._isOn || (this._onBulbs && this._pending);
+    return lampOn || (showing && this._pickedParts.some((i) => parts[i].b > 0));
   }
 
   // Not every light can do colour, so only ask each one for what it can do.
@@ -1054,8 +1278,8 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
   }
 
   _applyPattern(update) {
-    const picked = this._pickedSegments;
-    const targets = picked.length ? picked : range(this._count);
+    const picked = this._pickedParts;
+    const targets = picked.length ? picked : range(this._size);
     this._change((all) => {
       const changed = update(targets.map((i) => all[i]));
       targets.forEach((i, n) => (all[i] = changed[n]));
@@ -1071,7 +1295,7 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     if (!this.shadowRoot.firstChild) this._build();
     this._watch();
     const settled = this._device.ready && Date.now() >= (this._compareAfter || 0);
-    if (this._paint && settled && !this._dirty && !this._flushing && this._device.main) {
+    if (this._paint && settled && !this._dirty && !this._flushing && !this._applying && this._device.main) {
       const next = reconcile(this._paint, this._device.snapshot(), this._count);
       const changed = JSON.stringify(next) !== JSON.stringify(this._paint);
       const looksDifferent = next.mode !== this._paint.mode || JSON.stringify(next.colors) !== JSON.stringify(this._paint.colors);
@@ -1086,7 +1310,7 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     this.shadowRoot.innerHTML = `<style>${STAGE_CSS}${CONTROL_CSS}${CARD_CSS}</style>${SKELETON}`;
     this._el = {};
     for (const el of this.shadowRoot.querySelectorAll("[id]")) this._el[el.id] = el;
-    const { stage, photo, strip, picks, tabs, panel, retry, undo, restore } = this._el;
+    const { stage, photo, modes, strip, picks, tabs, panel, retry, undo, restore, apply } = this._el;
 
     photo.addEventListener("load", () => {
       this._natural = photo.naturalWidth / photo.naturalHeight || 0;
@@ -1112,6 +1336,12 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
       this._refresh();
     });
 
+    modes.addEventListener("click", (ev) => {
+      const view = ev.target.closest("[data-view]")?.dataset.view;
+      if (!view || !this._interactive) return;
+      this._chosenView = view;
+      this._refresh();
+    });
     strip.addEventListener("click", (ev) => {
       const key = ev.target.closest("[data-key]")?.dataset.key;
       if (key) this._pick([key], !this._picked.has(key));
@@ -1131,9 +1361,10 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     });
     retry.addEventListener("click", () => this._retry?.());
     undo.addEventListener("click", () => {
-      const colors = this._undo.pop();
-      if (colors) this._setSegments(colors);
+      const colors = this._undo[this._view].pop();
+      if (colors) this._setParts(colors);
     });
+    apply.addEventListener("click", () => this._applyBulbs());
     restore.addEventListener("click", () => this._setSegments(fitSegments(this._paint.colors, this._count, "#ffffff")));
     panel.addEventListener("click", (ev) => this._panelClick(ev));
     panel.addEventListener("change", (ev) => this._panelChange(ev));
@@ -1178,12 +1409,19 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     if (key && this._picked.has(key) !== sweep.on) this._pick([key], sweep.on);
   }
 
-  // Dots, segment buttons and chips only change with the settings.
+  // Dots, number buttons and chips only change with the settings, and between
+  // segments and bulbs.
   _layout() {
     const config = this._config;
     const aspect = parseAspect(config.aspect_ratio) || this._natural || 16 / 9;
     const url = imageUrl(this._hass, config);
-    const key = JSON.stringify([aspect, url, this._count, config.runs, config.lights, config.title, config.entity]);
+    const bulbs = this._onBulbs;
+    const size = this._size;
+    const noun = this._noun;
+    const prefix = noun[0];
+    const key = JSON.stringify([
+      aspect, url, this._count, bulbs, size, config.runs, config.lights, config.title, config.entity,
+    ]);
     if (key === this._layoutKey) return;
     this._layoutKey = key;
     const { title, stage, photo, empty, dots, strip, picks } = this._el;
@@ -1201,9 +1439,11 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     }
 
     this._dots = [];
-    const runs = listOf(config.runs).filter((run) => run && typeof run === "object");
+    let runs = listOf(config.runs).filter((run) => run && typeof run === "object");
+    if (bulbs) runs = bulbRuns(runs, this._count, size, aspect);
     for (const run of runs) {
-      for (const dot of dotsFor(run, this._count, aspect)) this._dots.push({ ...dot, key: `s:${dot.segment}` });
+      const spots = bulbs ? bulbDotsFor(run, size, aspect) : dotsFor(run, size, aspect);
+      for (const dot of spots) this._dots.push({ ...dot, key: `${prefix}:${dot.segment}` });
     }
     for (const lamp of this._lamps) {
       const at = { x: clamp(Number(lamp.x) || 0, 0, 100), y: clamp(Number(lamp.y) || 0, 0, 100) };
@@ -1215,17 +1455,18 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
       .map((d, i) => `<div class="dot${d.entity ? " lamp" : ""}" style="left:${d.x}%;top:${d.y}%;--delay:${-((i * 7) % 24) / 10}s"></div>`)
       .join("");
 
-    strip.classList.toggle("many", this._count > 20);
-    strip.innerHTML = range(this._count)
-      .map((i) => `<button data-key="s:${i}" aria-label="Segment ${i + 1}">${i + 1}</button>`)
+    strip.classList.toggle("many", size > 20);
+    strip.setAttribute("aria-label", bulbs ? "Bulbs" : "Segments");
+    strip.innerHTML = range(size)
+      .map((i) => `<button data-key="${prefix}:${i}" aria-label="${bulbs ? "Bulb" : "Segment"} ${i + 1}">${i + 1}</button>`)
       .join("");
 
-    const allKeys = [...range(this._count).map((i) => `s:${i}`), ...this._lamps.map((l) => `e:${l.entity}`)];
+    const allKeys = [...range(size).map((i) => `${prefix}:${i}`), ...this._lamps.map((l) => `e:${l.entity}`)];
     this._groups = [
       { name: "All", keys: allKeys },
       ...runs.map((run, i) => ({
         name: run.name || `Line ${i + 1}`,
-        keys: parseSegments(run.segments, this._count).map((s) => `s:${s}`),
+        keys: parseSegments(bulbs ? run.bulbs : run.segments, size).map((n) => `${prefix}:${n}`),
       })),
       ...this._lamps.map((lamp) => ({ lamp, keys: [`e:${lamp.entity}`] })),
     ].filter((group) => group.keys.length);
@@ -1236,12 +1477,17 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
   _refresh() {
     if (!this._el || !this._hass || !this._config) return;
     this._layout();
-    const { dots, strip, picks, badge, summary, error, retry, restore, undo, panel } = this._el;
+    const { dots, modes, strip, picks, badge, summary, error, retry, restore, undo, apply, panel } = this._el;
     const device = this._device;
     const ready = this._interactive;
-    const segments = this._segments;
+    const parts = this._parts;
+    const bulbs = this._onBulbs;
+    const pending = bulbs && this._pending;
     const on = this._isOn;
-    const scene = on && this._paint?.mode === "scene";
+    const scene = !bulbs && on && this._paint?.mode === "scene";
+    // Segments can't say what single bulbs look like.
+    const showingBulbs = !bulbs && on && this._paint?.mode === "bulbs";
+    const unknown = scene || showingBulbs;
     const glow = 0.45 + (0.55 * this._brightness) / 100;
 
     this._dots.forEach((dot, i) => {
@@ -1255,9 +1501,9 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
         color = Array.isArray(a.rgb_color) ? rgbToHex(a.rgb_color) : WARM_WHITE;
       } else {
         // Nothing says which colours a scene uses, so don't pretend to know.
-        color = scene ? "#dfe7ff" : segments[dot.segment].c;
-        lit = on && (scene || shown(segments[dot.segment]) !== "#000000");
-        el.style.opacity = lit && !scene ? glow * (0.4 + (0.6 * segments[dot.segment].b) / 100) : "";
+        color = unknown ? "#dfe7ff" : parts[dot.segment].c;
+        lit = (on || pending) && (unknown || shown(parts[dot.segment]) !== "#000000");
+        el.style.opacity = lit && !unknown ? glow * (0.4 + (0.6 * parts[dot.segment].b) / 100) : "";
       }
       el.style.background = color;
       el.style.boxShadow = `0 0 8px 2px ${color}, 0 0 20px 5px ${color}80`;
@@ -1267,11 +1513,11 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     });
 
     [...strip.children].forEach((button, i) => {
-      const fill = scene || !on ? "#3a4150" : shown(segments[i]);
+      const fill = unknown || !(on || pending) ? "#3a4150" : shown(parts[i]);
       const [r, g, b] = hexToRgb(fill);
       button.style.setProperty("--fill", fill);
       button.style.setProperty("--ink", r * 0.299 + g * 0.587 + b * 0.114 > 140 ? "#000" : "#fff");
-      button.setAttribute("aria-pressed", String(this._picked.has(`s:${i}`)));
+      button.setAttribute("aria-pressed", String(this._picked.has(button.dataset.key)));
       button.disabled = !ready;
     });
     this._groups.forEach((group, i) => {
@@ -1284,17 +1530,33 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     });
 
     const playing = scene ? device.nameOf(this._paint.playing) : "";
-    badge.hidden = !scene;
-    badge.textContent = playing ? `Playing: ${playing}` : "Playing a scene";
+    badge.hidden = !unknown && !pending;
+    if (pending) badge.textContent = "Preview: not on your lights yet";
+    else if (showingBulbs) badge.textContent = "Showing your bulb design";
+    else badge.textContent = playing ? `Playing: ${playing}` : "Playing a scene";
+
+    modes.hidden = !this._config.bulbs;
+    const problem = modes.hidden ? "" : device.bulbProblem;
+    for (const button of modes.querySelectorAll("[data-view]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.view === this._view));
+      button.disabled = !ready || (button.dataset.view === "bulbs" && Boolean(problem));
+    }
+    const note = this._el["bulb-note"];
+    note.hidden = !problem;
+    if (note.textContent !== problem) note.textContent = problem;
 
     summary.textContent = this._problem || this._summary;
     error.hidden = !this._error;
     error.textContent = this._error || "";
     retry.hidden = !this._error || !this._retry;
-    undo.hidden = !this._undo.length || !ready;
-    restore.hidden = !ready || !this._paint?.colors || this._paint.mode === "segments";
+    undo.hidden = !this._undo[this._view].length || !ready;
+    restore.hidden = !ready || bulbs || !this._paint?.colors || this._paint.mode === "segments";
+    apply.hidden = !ready || !bulbs;
+    apply.disabled = Boolean(this._applying);
+    apply.textContent = pending ? "Apply to lights" : "Apply again";
     panel.inert = !ready;
-    this._refreshPanel();
+    if (this._panelView !== this._view) this._drawPanel();
+    else this._refreshPanel();
   }
 
   get _problem() {
@@ -1306,12 +1568,12 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     return "";
   }
   get _summary() {
-    if (this._flushing) return "Sending…";
-    const segments = this._pickedSegments.length;
+    if (this._flushing || this._applying) return "Sending…";
+    const picked = this._pickedParts.length;
     const lamps = this._pickedLamps.length;
     const parts = [];
-    if (this._whole) parts.push("Whole string");
-    else if (segments) parts.push(`${segments} segment${segments > 1 ? "s" : ""}`);
+    if (this._whole) parts.push(this._onBulbs ? "All bulbs" : "Whole string");
+    else if (picked) parts.push(`${picked} ${this._noun}${picked > 1 ? "s" : ""}`);
     if (lamps) parts.push(`${lamps} other light${lamps > 1 ? "s" : ""}`);
     return `Changing: ${parts.join(" and ")}`;
   }
@@ -1324,6 +1586,7 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
 
   _drawPanel() {
     const { panel } = this._el;
+    this._panelView = this._view;
     this._panelKey = null;
     this._confirm = null;
     panel.innerHTML = this[`_panel_${this._tab}`]();
@@ -1358,8 +1621,8 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
   _refresh_color() {
     const wheel = this._find("wheel");
     if (!wheel) return;
-    const segments = this._segments;
-    const first = this._pickedSegments[0];
+    const parts = this._parts;
+    const first = this._pickedParts[0] ?? (this._onBulbs && this._whole ? 0 : undefined);
     const lamp = this._hass.states[this._pickedLamps[0]]?.attributes;
     const useLamp = !this._whole && first === undefined && lamp;
     let color = this._solid;
@@ -1367,9 +1630,9 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     if (useLamp) {
       color = Array.isArray(lamp.rgb_color) ? rgbToHex(lamp.rgb_color) : WARM_WHITE;
       brightness = Math.round((lamp.brightness ?? 255) / 2.55);
-    } else if (first !== undefined && (!this._whole || this._paint?.mode === "segments")) {
-      color = segments[first].c;
-      if (!this._whole) brightness = segments[first].b;
+    } else if (first !== undefined && (!this._whole || this._onBulbs || this._paint?.mode === "segments")) {
+      color = parts[first].c;
+      if (!this._whole) brightness = parts[first].b;
     }
     if (this._wheelColor) color = this._wheelColor;
     const [hue, saturation] = rgbToHs(hexToRgb(color));
@@ -1401,6 +1664,7 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
 
   _panel_patterns() {
     const { kind, colors, block } = this._pattern;
+    const noun = this._noun;
     return `
       <div class="block"><div class="label">Palette</div><div class="row">
         ${PALETTES.map(([name, list], i) => `<button class="btn" data-palette="${i}">${colorStrip(list)}${esc(name)}</button>`).join("")}
@@ -1412,16 +1676,16 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
       </div></div>
       <div class="block"><div class="label">Pattern</div><div class="row">
         ${PATTERNS.map(([id, name]) => `<button class="btn" data-kind="${id}" aria-pressed="${id === kind}">${name}</button>`).join("")}
-        ${kind === "repeat" ? `<label class="row muted">Segments per color <input type="number" id="block" min="1" max="20" value="${block}" style="width:72px"></label>` : ""}
+        ${kind === "repeat" ? `<label class="row muted">${noun === "bulb" ? "Bulbs" : "Segments"} per color <input type="number" id="block" min="1" max="20" value="${block}" style="width:72px"></label>` : ""}
       </div></div>
       <div class="row">
         <button class="btn main" data-do="apply">Apply pattern</button>
-        <button class="btn" data-do="back" aria-label="Move colors back one segment">◀ Move</button>
-        <button class="btn" data-do="forward" aria-label="Move colors forward one segment">Move ▶</button>
+        <button class="btn" data-do="back" aria-label="Move colors back one ${noun}">◀ Move</button>
+        <button class="btn" data-do="forward" aria-label="Move colors forward one ${noun}">Move ▶</button>
         <button class="btn" data-do="flip">Reverse</button>
         <button class="btn" data-do="mirror">Mirror</button>
       </div>
-      <p class="muted" style="margin:12px 0 0">Select two or more segments to change only those.</p>`;
+      <p class="muted" style="margin:12px 0 0">Select two or more ${noun}s to change only those.</p>`;
   }
 
   _panel_scenes() {
@@ -1492,12 +1756,14 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
         <input class="grow" type="text" id="name" maxlength="60" placeholder="Name this design" aria-label="Design name">
         <button class="btn main" data-do="save">Save current colors</button>
       </div>
+      ${this._onBulbs ? '<p class="muted">These are your bulb designs. Use shows one on the picture, then Apply sends it to your lights.</p>' : ""}
       ${designs || '<p class="muted">Paint your lights, then save the colors here to use them again.</p>'}`;
   }
   async _saveDesigns(designs) {
+    const view = this._view;
     try {
-      await this._device.save("designs", designs);
-      this._designs = designs;
+      await this._device.save(view === "bulbs" ? "bulb_designs" : "designs", designs);
+      this._saved[view] = designs;
       this._error = "";
     } catch (err) {
       this._error = errorText(err);
@@ -1538,7 +1804,7 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
     const box = this._find("controls");
     if (!box) return;
     const ids = this._controls;
-    this._el.panel.querySelector('[data-do="resend"]').disabled = !this._paint?.colors;
+    this._el.panel.querySelector('[data-do="resend"]').disabled = this._onBulbs ? Boolean(this._applying) : !this._paint?.colors;
     const key = JSON.stringify(
       ids.map((id) => {
         const { state, attributes: a } = this._hass.states[id];
@@ -1622,6 +1888,7 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
       case "stop":
         return this._stopPlaying();
       case "resend":
+        if (this._onBulbs) return this._applyBulbs();
         this._sent = [];
         return this._setSegments(fitSegments(this._paint.colors, this._count, "#ffffff"));
       case "details":
@@ -1631,12 +1898,12 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
       case "save": {
         const title = this._find("name").value.trim();
         if (!title) return this._find("name").focus();
-        const saved = { name: title, colors: this._segments };
+        const saved = { name: title, colors: this._parts };
         const same = this._designs.findIndex((d) => d.name === title);
         return this._saveDesigns(same < 0 ? [...this._designs, saved] : this._designs.map((d, i) => (i === same ? saved : d)));
       }
       case "use":
-        return design && this._change(() => fitSegments(design.colors, this._count, "#000000"));
+        return design && this._change(() => fitSegments(design.colors, this._size, "#000000"));
       case "delete":
         if (this._confirm !== index) {
           this._confirm = index;
@@ -1650,10 +1917,11 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
         const text = document.createElement("textarea");
         text.readOnly = true;
         text.setAttribute("aria-label", "Actions for an automation");
-        text.value = designYaml(
+        const makeYaml = this._onBulbs ? bulbDesignYaml : designYaml;
+        text.value = makeYaml(
           this._device.entity,
           this._device.deviceId,
-          fitSegments(design.colors, this._count, "#000000")
+          fitSegments(design.colors, this._size, "#000000")
         );
         const help = document.createElement("div");
         help.className = "muted";
@@ -1726,6 +1994,10 @@ class SkylightGoveeOutdoorLightsCard extends HTMLElement {
 const FIELDS = {
   entity: ["Govee light", "The light itself, such as “Outdoor Lights”. Not a segment, group or helper."],
   segments: ["Number of segments", "Leave empty to find this automatically."],
+  bulbs: [
+    "Number of bulbs (experimental)",
+    `Lets you paint single bulbs on an ${BULB_MODELS.join(", ")}, up to ${MAX_BULBS}. Leave empty to turn it off.`,
+  ],
   title: ["Title"],
   image: ["Photo address", "Filled in when you upload a photo. You can also use a path such as /local/house.jpg."],
   image_opacity: ["Photo brightness", "Darker photos make the lights stand out."],
@@ -1756,9 +2028,10 @@ const EDITOR_CSS = `
   .item { margin-top:10px; padding:12px; border:1px solid var(--divider-color); border-radius:12px; }
   .item.active { border-color:var(--primary-color); }
   .fields { display:grid; grid-template-columns:2fr 2fr 1fr; gap:8px; margin-bottom:8px; }
+  .fields.bulbs { grid-template-columns:2fr 2fr 2fr 1fr; }
   .fields label { display:grid; gap:4px; font-size:.85em; color:var(--secondary-text-color); min-width:0; }
   .fields input { width:100%; }
-  @media (max-width:450px) { .fields { grid-template-columns:1fr 1fr; } .fields label:first-child { grid-column:1/-1; } }
+  @media (max-width:450px) { .fields, .fields.bulbs { grid-template-columns:1fr 1fr; } .fields label:first-child { grid-column:1/-1; } }
 `;
 
 class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
@@ -1796,6 +2069,9 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
   get _aspect() {
     return parseAspect(this._config.aspect_ratio) || this._natural || 16 / 9;
   }
+  get _bulbRuns() {
+    return bulbRuns(this._runs, this._device.count, this._device.bulbs, this._aspect);
+  }
 
   // Only what's being changed is touched, so any other YAML is kept as it is.
   _set(changes, quiet) {
@@ -1814,6 +2090,10 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
   }
   _setRun(index, changes, quiet) {
     this._set({ runs: this._runs.map((run, i) => (i === index ? { ...run, ...changes } : run)) }, quiet);
+  }
+  // Numbering one line by hand keeps the numbers the others have now.
+  _setBulbs(index, bulbs) {
+    this._set({ runs: this._bulbRuns.map((run, i) => (i === index ? { ...run, bulbs } : run)) });
   }
   _setLamp(index, changes, quiet) {
     this._set({ lights: this._lamps.map((lamp, i) => (i === index ? { ...lamp, ...changes } : lamp)) }, quiet);
@@ -1845,6 +2125,7 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
         <div id="runs"></div>
         <div class="row" style="margin-top:10px">
           <button class="btn" id="share">Number segments by line length</button>
+          <button class="btn" id="share-bulbs" hidden>Number bulbs by line length</button>
         </div>
       </section>
       <section>
@@ -1873,6 +2154,7 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
       this._form(el.basics, () => [
         { name: "entity", required: true, selector: { entity: { filter: { domain: "light", integration: "govee" } } } },
         { name: "segments", selector: { number: { min: 1, max: MAX_SEGMENTS, mode: "box" } } },
+        { name: "bulbs", selector: { number: { min: 1, max: MAX_BULBS, mode: "box" } } },
         { name: "title", selector: { text: {} } },
       ]),
       this._form(el.looks, () => [
@@ -1907,6 +2189,9 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
     el.finish.addEventListener("click", () => this._finish());
     el["remove-point"].addEventListener("click", () => this._removePoint());
     el.share.addEventListener("click", () => this._set({ runs: shareSegments(this._runs, this._device.count, this._aspect) }));
+    el["share-bulbs"].addEventListener("click", () =>
+      this._set({ runs: shareSegments(this._runs, this._device.bulbs, this._aspect, "bulbs") })
+    );
     el.locate.addEventListener("click", () => (this._locating < 0 ? this._locate(0) : this._stopLocating()));
     el.previous.addEventListener("click", () => this._locate(this._locating - 1));
     el.next.addEventListener("click", () => this._locate(this._locating + 1));
@@ -1932,6 +2217,8 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
         this._update();
       } else if (act === "reverse") {
         this._setRun(i, { segments: formatSegments(parseSegments(this._runs[i].segments).reverse()) });
+      } else if (act === "reverse-bulbs") {
+        this._setBulbs(i, formatSegments(parseSegments(this._bulbRuns[i].bulbs).reverse()));
       } else if (act === "delete") {
         this._active = -1;
         this._drawing = false;
@@ -1942,6 +2229,11 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
     el.runs.addEventListener("change", (ev) => {
       const { run, field } = ev.target.dataset;
       if (!field) return;
+      if (field === "bulbs") {
+        ev.target.value = formatSegments(parseSegments(ev.target.value, this._device.bulbs));
+        this._setBulbs(Number(run), ev.target.value);
+        return;
+      }
       const changes = { [field]: ev.target.value.trim() };
       if (field === "segments") this._autoNumber = false;
       if (field === "lights") changes.lights = clamp(Math.round(Number(ev.target.value)) || 0, 0, MAX_DOTS) || undefined;
@@ -1962,6 +2254,7 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
     form.computeLabel = (field) => FIELDS[field.name]?.[0] || field.name;
     form.computeHelper = (field) => {
       const help = FIELDS[field.name]?.[1];
+      if (field.name === "bulbs" && this._config.bulbs) return `${help} ${this._device.bulbProblem}`.trim();
       if (field.name !== "segments") return help;
       const found = this._device.foundCount;
       return found ? `${help} Found ${found}.` : `${help} None found, so ${DEFAULT_SEGMENTS} is used. Check your light in the Govee app.`;
@@ -2152,7 +2445,8 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
     const bound = Object.assign(Object.create(GoveeDevice.prototype), target);
     const play = paint.mode === "scene" ? now.play || paint.playing : "";
     const colors = paint.mode === "segments" && paint.colors ? fitSegments(paint.colors, device.count, "#ffffff") : null;
-    return { device: bound, on: now.on, play, colors, color };
+    const bulbs = paint.mode === "bulbs" && paint.bulbs?.length ? paint.bulbs.map(cleanSegment) : null;
+    return { device: bound, on: now.on, play, colors, bulbs, color };
   }
   async _stopLocating() {
     if (this._locating < 0) return;
@@ -2163,8 +2457,9 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
         const before = this._before;
         this._before = null;
         if (!before) return;
-        const { device, on, play, colors, color } = before;
+        const { device, on, play, colors, bulbs, color } = before;
         if (play) await device.start(play);
+        else if (bulbs) await device.showBulbs(bulbs.map(shown));
         else if (colors) for (const write of planWrites(colors.map(shown), [])) await device.paint(write.segments, write.hex);
         else await device.turnOn(color || {});
         if (!on) await device.turnOff();
@@ -2204,6 +2499,7 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
     el.finish.hidden = !this._drawing;
     el["remove-point"].hidden = this._point < 0 || this._active < 0;
     el.share.hidden = this._runs.length < 1;
+    el["share-bulbs"].hidden = this._runs.length < 1 || !this._device.bulbs;
     const active = this._runs[this._active];
     const unnumbered = active && !this._autoNumber && !parseSegments(active.segments, this._device.count).length;
     el.help.textContent = unnumbered
@@ -2275,32 +2571,36 @@ class SkylightGoveeOutdoorLightsEditor extends HTMLElement {
   // Rebuilt only when lines come or go, so that typing isn't interrupted.
   _drawRuns() {
     const box = this._el.runs;
-    const key = `${this._runs.length}|${this._active}|${this._drawing}`;
+    const bulbs = this._device.bulbs;
+    const key = `${this._runs.length}|${this._active}|${this._drawing}|${Boolean(bulbs)}`;
     if (key !== this._runsKey) {
       this._runsKey = key;
       box.innerHTML = this._runs
         .map(
           (run, i) => `
           <div class="item${i === this._active ? " active" : ""}">
-            <div class="fields">
+            <div class="fields${bulbs ? " bulbs" : ""}">
               <label>Name<input type="text" data-run="${i}" data-field="name" maxlength="40"></label>
               <label>Segments<input type="text" data-run="${i}" data-field="segments" placeholder="1-5, 8"></label>
+              ${bulbs ? `<label>Bulbs<input type="text" data-run="${i}" data-field="bulbs" placeholder="1-20"></label>` : ""}
               <label>Lights<input type="number" data-run="${i}" data-field="lights" min="1" max="${MAX_DOTS}"></label>
             </div>
             <div class="row">
               <button class="btn" data-run="${i}" data-act="edit" aria-pressed="${i === this._active}">Move points</button>
               <button class="btn" data-run="${i}" data-act="extend">Add points</button>
               <button class="btn" data-run="${i}" data-act="reverse">Reverse</button>
+              ${bulbs ? `<button class="btn" data-run="${i}" data-act="reverse-bulbs">Reverse bulbs</button>` : ""}
               <button class="btn danger" data-run="${i}" data-act="delete">Delete</button>
             </div>
           </div>`
         )
         .join("");
     }
+    const runs = bulbs ? this._bulbRuns : this._runs;
     for (const input of box.querySelectorAll("input")) {
       if (this.shadowRoot.activeElement === input) continue;
       const { run, field } = input.dataset;
-      const value = this._runs[Number(run)]?.[field];
+      const value = runs[Number(run)]?.[field];
       input.value = Array.isArray(value) ? formatSegments(parseSegments(value)) : (value ?? "");
       if (field === "lights") {
         input.placeholder = parseSegments(this._runs[Number(run)]?.segments, this._device.count).length * DOTS_PER_SEGMENT;

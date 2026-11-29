@@ -21,7 +21,7 @@ Bring your Govee outdoor lights into your Home Assistant dashboard: upload a pho
 - [Install](#install)
 - [Set up](#set-up)
 - [Quick start](#quick-start)
-- [Using it](#using-it): [choosing lights](#choosing-lights) · [color](#color) · [patterns](#patterns) · [scenes](#scenes) · [saved designs](#saved-designs) · [more controls](#more-controls)
+- [Using it](#using-it): [choosing lights](#choosing-lights) · [color](#color) · [patterns](#patterns) · [scenes](#scenes) · [saved designs](#saved-designs) · [single bulbs](#single-bulbs-experimental) · [more controls](#more-controls)
 - [Example dashboard](#example-dashboard)
 - [Automation ideas](#automation-ideas)
 - [Reference](#reference): [settings](#settings) · [segments](#segments) · [actions and entities](#actions-and-entities)
@@ -75,7 +75,7 @@ This card doesn't need your light groups. Before deleting them, check that nothi
 1. **Add your photo.** In the card's editor, select **Upload photo**. Large photos are made smaller first.
 2. **Draw your lights.** Select **Add line** and click along the roofline, starting from the end where the lowest-numbered segment is. Then select **Done drawing**. Add another line for each separate stretch, such as the garage. Drag a point to move it, or a small dot to add a bend.
 3. **Check the numbers.** Lines are numbered by length until you change the numbers yourself. Under **Find a segment**, select **Start** and step through the segments on your house. If one lights up somewhere else, change that line's [**Segments**](#segments). Select **Stop**, and your lights go back to how they were.
-4. **Match the bulbs.** Set **Lights** to the number of bulbs on each line. This only changes the picture: each segment can cover several bulbs, and they always change together.
+4. **Match the bulbs.** Set **Lights** to the number of bulbs on each line. This only changes the picture: each segment can cover several bulbs, and they change together. On an H705E, you can also try [painting single bulbs](#single-bulbs-experimental).
 5. **Add other lights**, such as a porch light, and drag them into place.
 6. Save the card, then try it out: tap some lights on the photo and choose a color.
 
@@ -119,6 +119,33 @@ While something plays, the lights on the picture twinkle in white. Govee doesn't
 ### Saved designs
 
 Name your current colors and save them, then select **Use** to bring them back. Saving with a name you've already used replaces that design. Select **Automation** to get a design's [actions for an automation](#automation-ideas).
+
+### Single bulbs (experimental)
+
+On an **H705E** (Permanent Outdoor Lights 2), you can give each bulb its own color. This is off by default, and segments still work as before.
+
+> [!WARNING]
+> This uses an undocumented Govee feature through the integration's debugging action, `govee.send_raw_ptreal`. A Govee update could break it, and a command the lights don't expect can leave them in an unexpected mode. If that happens, choose a color or play a scene. If that doesn't help, turn the lights' power off and on.
+
+You need:
+
+- An H705E with up to 77 bulbs. Longer strings aren't supported.
+- Version **2026.11.1** or newer of the Govee integration, with either a working local (LAN) connection to the lights or your Govee account signed in.
+- A Home Assistant **administrator** account. Home Assistant doesn't let other users run this action.
+
+To set it up:
+
+1. Edit the card and set **Number of bulbs** to the number on your house. Count them, because the number of segments doesn't tell you.
+2. Check each line's **Bulbs**, such as `1-36`, or `60-37` if the line was drawn from the other end. Bulb 1 is the one nearest the controller. If you have four times as many bulbs as segments, the card works these out from your segments. Otherwise, it shares them out by line length. **Reverse bulbs** switches a line's direction without changing its segments.
+
+To use it:
+
+1. Select **Bulbs** under the photo, then choose bulbs and colors, or apply a pattern. Nothing is sent yet: the photo says **Preview** until your changes are on the lights. With nothing selected, colors and patterns change every bulb.
+2. Select **Apply to lights**. This sends every bulb at once, and turns the lights on if they're off.
+
+**Undo** only changes the preview, so apply again afterward. Changes you haven't applied or saved are lost when you reload the page. Whole-string brightness and power still change the lights right away. If the lights stop showing your design, select **Apply again**.
+
+Bulb designs are saved separately from segment designs, and **Automation** works for them too. Painting a segment replaces the whole bulb design. **Bulbs** still has it, so you can apply it again.
 
 ### More controls
 
@@ -226,13 +253,14 @@ The visual editor has all of these except `color_presets`, `device_id` and the `
 |---|---|---|
 | `entity` | Required | The Govee light. |
 | `segments` | Found automatically, or 15 | Number of segments. |
+| `bulbs` | Off | Number of bulbs, from 1 to 77, to [paint single bulbs](#single-bulbs-experimental) on an H705E. |
 | `title` | None | Title above the photo. |
 | `image` | None | The photo's address. |
 | `image_opacity` | `0.6` | Photo brightness, from 0.05 to 1. |
 | `aspect_ratio` | The photo's shape | Such as `16:9`. Parts of the photo may be cropped. |
 | `light_size` | `10` | Size of each light, from 4 to 40. |
 | `color_presets` | 8 colors | Six-digit hex colors, such as `"#ff0000"`. |
-| `runs` | None | Your lines. Each has `name`, `segments`, `lights` and `points`. |
+| `runs` | None | Your lines. Each has `name`, `segments`, `lights` and `points`, and `bulbs` to number its bulbs. |
 | `lights` | None | Other lights. Each has `entity`, `x`, `y` and, if you like, `name`. |
 | `device_id` | Found automatically | The Home Assistant device to send segment colors to. |
 
@@ -250,6 +278,8 @@ The card counts segments from 1, like the names of the integration's segment ent
 
 `govee.set_segment_color` counts from 0, so segment 1 is `0` there. **Automation** converts the numbers for you.
 
+A line's `bulbs` are written the same way, with bulb 1 nearest the controller. If you number one line, number them all, because the card then stops working them out.
+
 ### Actions and entities
 
 The card doesn't add any actions or entities. It uses these:
@@ -257,6 +287,7 @@ The card doesn't add any actions or entities. It uses these:
 | Used for | Action or entity |
 |---|---|
 | Painting segments | `govee.set_segment_color`, once for each color |
+| Painting single bulbs | `govee.send_raw_ptreal`, once each time you apply |
 | The whole string and other lights | `light.turn_on`, `light.turn_off` |
 | Scenes, DIY scenes, snapshots and music modes | The light's `select` entities. If there's no scene list, the light's effects are used. |
 | Finding segments, and noticing changes made elsewhere | The light's segment entities, if it has them |
@@ -274,6 +305,10 @@ The card doesn't add any actions or entities. It uses these:
 
 **I painted in the Govee app, or an automation used a design, and the picture didn't change.** The card can't see either of these. See [Known limits](#known-limits).
 
+**I can't choose Bulbs.** The reason is shown next to the button. See [what you need](#single-bulbs-experimental).
+
+**I applied a bulb design, but the lights didn't change.** The card can't see what the lights are showing, only whether the integration reported an error. Select **Apply again**. If that doesn't help, check that the integration has a working LAN connection to your lights or that your Govee account is signed in.
+
 **There are no scenes.** In the Govee integration, select **Configure** and turn on the scene selectors. Then select **More → Refresh scenes**.
 
 **I got a rate limit error.** Wait a minute, then select **Try again**. If you've used the day's requests, wait until they reset. The integration's status checks use the same limit, so a longer polling interval leaves more for painting.
@@ -288,12 +323,12 @@ The card doesn't add any actions or entities. It uses these:
 
 ## Known limits
 
-- **This version hasn't been confirmed on real Govee lights yet.** It's been tested with automated tests and a simulated Home Assistant.
-- **You can't paint individual bulbs.** Segments are the smallest part the card can paint, and one can cover several bulbs.
+- **This version of the card hasn't been confirmed on real Govee lights yet.** It's been tested with automated tests and a simulated Home Assistant.
+- **Single bulbs are experimental and only for the H705E.** On other models, segments are the smallest part the card can paint, and one can cover several bulbs. The commands were tried by hand on one real H705E with 60 bulbs, and the automated tests check that the card makes the same ones. Other numbers of bulbs, dimming a bulb design, and whether one survives losing power haven't been tested on real lights.
 - **You can't create animations.** The integration can't create or edit Govee's DIY effects, or change a scene's speed or colors. Make DIY effects in the Govee app, select **More → Refresh scenes**, then play them from **Scenes**. The card doesn't animate the lights itself, because that would quickly use up your Govee requests.
 - **Govee limits requests** to 100 a minute and 10,000 a day, and the integration's status checks count toward that. Painting uses one request per color, however many segments share it. Three colors use 3 requests, but a gradient over 15 segments can use 15. Changes made in quick succession are combined.
-- **Govee doesn't report segment colors**, so the card remembers what it painted. It notices changes made in Home Assistant through segment entities, scenes or the main light. It can't see segments painted in the Govee app or set by other uses of `govee.set_segment_color`, including automations.
-- **After painting, some main light color changes are ignored for 90 seconds**, unless a Home Assistant user made them. Govee's own reports can change that color.
+- **Govee doesn't report segment colors**, so the card remembers what it painted. It notices changes made in Home Assistant through segment entities, scenes or the main light. It can't see segments painted in the Govee app or set by other uses of `govee.set_segment_color`, including automations. The same goes for bulb designs sent with `govee.send_raw_ptreal`.
+- **After painting or applying a bulb design, some main light color changes are ignored for 90 seconds**, unless a Home Assistant user made them. Govee's own reports can change that color.
 - **Painted colors and saved designs belong to your Home Assistant user.** They're on all of your devices, but other people don't see them. Photos and lines are part of the dashboard.
 - **Anyone with an uploaded photo's address can open it** if they can reach your Home Assistant, even without signing in. Home Assistant serves all uploaded images this way, with long random addresses.
 
